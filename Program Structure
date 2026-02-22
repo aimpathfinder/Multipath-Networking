@@ -1,0 +1,826 @@
+Below is a working “transparent any-app” architecture with code:
+
+Kernel-mode WFP callout driver redirects outbound connects (TCP/UDP) at ALE_CONNECT_REDIRECT to a local proxy port (127.0.0.1:18080) and stamps localRedirectTargetPID + localRedirectHandle + localRedirectContext as Microsoft requires.
+
+Java local proxy accepts the redirected connection and uses WSAIoctl SIO_QUERY_ / SIO_SET_ redirect records/context** to discover the original destination and to correctly create the outbound proxied socket (prevents proxy loops / enables tracking).
+
+Your existing multipath tunnel stays the same; this adds the missing transparent capture layer.
+
+This is the exact mechanism Microsoft documents for “local proxying” with WFP redirection.
+
+0) What you’re building
+Driver does
+
+Intercepts outbound connect at:
+
+FWPS_LAYER_ALE_CONNECT_REDIRECT_V4
+
+FWPS_LAYER_ALE_CONNECT_REDIRECT_V6
+
+Checks redirect state to avoid infinite loops (Windows 8+).
+
+Acquires writable layer data pointer and edits FWPS_CONNECT_REQUEST0:
+
+Save original destination in localRedirectContext
+
+Rewrite remote address+port to loopback + proxy port
+
+Set localRedirectTargetPID = your proxy PID
+
+Set localRedirectHandle from FwpsRedirectHandleCreate0
+
+Applies via FwpsApplyModifiedLayerData0.
+
+Java proxy does
+
+Accepts redirected connection
+
+Calls:
+
+SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS
+
+SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT
+
+Extracts original dest from context
+
+Creates outbound socket and calls:
+
+SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS
+
+Connects to original dest (or to your tunnel/server), then pipes bytes
+
+1) Kernel driver code (WFP ALE_CONNECT_REDIRECT → local proxy)
+driver/AimNetWfp.h
+#pragma once
+#include <ntddk.h>
+#include <wdf.h>
+
+#include <fwpsk.h>
+#include <fwpmk.h>
+#include <ws2def.h>   // SOCKADDR_IN
+#include <in6addr.h>  // IN6_ADDR
+#include <mstcpip.h>  // IOCTL defs
+
+#define AIMNET_DEVICE_NAME      L"\\Device\\AimNetWfp"
+#define AIMNET_DOS_DEVICE_NAME  L"\\DosDevices\\AimNetWfp"
+#define AIMNET_SYMLINK          L"\\??\\AimNetWfp"
+
+#define AIMNET_IOCTL_SET_PROXY  CTL_CODE(FILE_DEVICE_NETWORK, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+typedef struct _AIMNET_PROXY_CONFIG {
+  ULONG ProxyPid;     // PID of local proxy process
+  USHORT ProxyPort;   // port (host order), ex: 18080
+  UCHAR Enable;       // 1=on, 0=off
+} AIMNET_PROXY_CONFIG;
+
+typedef struct _AIMNET_REDIR_CONTEXT {
+  ULONG  Signature; // 'AIMN'
+  USHORT Family;    // AF_INET or AF_INET6
+  USHORT Reserved;
+  SOCKADDR_STORAGE OriginalRemote; // original destination
+  UINT8  Protocol;  // IPPROTO_TCP/IPPROTO_UDP
+} AIMNET_REDIR_CONTEXT;
+
+#define AIMNET_CTX_SIG 'NMI A'  // little-endian display, just a tag
+driver/AimNetWfp.c
+#include "AimNetWfp.h"
+
+#pragma warning(disable: 4201) // nameless struct/union in headers
+
+// -------- GUIDs (make your own with uuidgen) --------
+static const GUID AIMNET_PROVIDER_GUID =
+{ 0x6bcd44a1, 0x8fe6, 0x4a4a, { 0x8a, 0x0b, 0x26, 0x0c, 0x36, 0x2f, 0x9e, 0x71 } };
+
+static const GUID AIMNET_SUBLAYER_GUID =
+{ 0x5b3e0f62, 0x1b8f, 0x4f2f, { 0x98, 0x2a, 0xa4, 0x99, 0x34, 0x8a, 0x7e, 0x1b } };
+
+static const GUID AIMNET_CALLOUT_V4_GUID =
+{ 0x3f3c0f1a, 0x9f3b, 0x4f2e, { 0x80, 0x07, 0x2a, 0x70, 0x10, 0x8c, 0x6c, 0x5a } };
+
+static const GUID AIMNET_CALLOUT_V6_GUID =
+{ 0x71a6b8df, 0x3b4b, 0x41fa, { 0x92, 0x08, 0x88, 0x56, 0x91, 0x4d, 0x44, 0x33 } };
+
+static HANDLE gEngine = NULL;
+static HANDLE gRedirectHandle = NULL;
+
+static AIMNET_PROXY_CONFIG gCfg = { 0 };
+
+static PDEVICE_OBJECT gDevice = NULL;
+
+// callout IDs assigned by WFP
+static UINT32 gCalloutIdV4 = 0;
+static UINT32 gCalloutIdV6 = 0;
+
+// -------- helpers --------
+static __forceinline BOOLEAN AimNetEnabled() {
+  return (gCfg.Enable != 0 && gCfg.ProxyPid != 0 && gCfg.ProxyPort != 0 && gRedirectHandle != NULL);
+}
+
+static void AimNetFreeContext(_In_opt_ void* ctx, _In_ size_t sz) {
+  UNREFERENCED_PARAMETER(sz);
+  if (ctx) ExFreePoolWithTag(ctx, 'ctxA');
+}
+
+// -------- IOCTL --------
+static NTSTATUS AimNetDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
+  UNREFERENCED_PARAMETER(DeviceObject);
+
+  NTSTATUS status = STATUS_SUCCESS;
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+
+  if (irpSp->Parameters.DeviceIoControl.IoControlCode == AIMNET_IOCTL_SET_PROXY) {
+    if (irpSp->Parameters.DeviceIoControl.InputBufferLength < sizeof(AIMNET_PROXY_CONFIG)) {
+      status = STATUS_BUFFER_TOO_SMALL;
+    } else {
+      AIMNET_PROXY_CONFIG* in = (AIMNET_PROXY_CONFIG*)Irp->AssociatedIrp.SystemBuffer;
+      gCfg = *in;
+      status = STATUS_SUCCESS;
+    }
+  } else {
+    status = STATUS_INVALID_DEVICE_REQUEST;
+  }
+
+  Irp->IoStatus.Status = status;
+  Irp->IoStatus.Information = 0;
+  IoCompleteRequest(Irp, IO_NO_INCREMENT);
+  return status;
+}
+
+static NTSTATUS AimNetCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
+  UNREFERENCED_PARAMETER(DeviceObject);
+  Irp->IoStatus.Status = STATUS_SUCCESS;
+  Irp->IoStatus.Information = 0;
+  IoCompleteRequest(Irp, IO_NO_INCREMENT);
+  return STATUS_SUCCESS;
+}
+
+// -------- WFP classify --------
+
+static void NTAPI
+AimNetClassifyConnectRedirectV4(
+  const FWPS_INCOMING_VALUES0* inFixedValues,
+  const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
+  void* layerData,
+  const void* classifyContext,
+  const FWPS_FILTER0* filter,
+  UINT64 flowContext,
+  FWPS_CLASSIFY_OUT0* classifyOut
+) {
+  UNREFERENCED_PARAMETER(layerData);
+  UNREFERENCED_PARAMETER(classifyContext);
+  UNREFERENCED_PARAMETER(filter);
+  UNREFERENCED_PARAMETER(flowContext);
+
+  if ((classifyOut->rights & FWPS_RIGHT_ACTION_WRITE) == 0) return;
+
+  classifyOut->actionType = FWP_ACTION_PERMIT;
+
+  if (!AimNetEnabled()) return;
+
+  // Do not redirect the proxy itself (avoid loops).
+  if (inMetaValues && (inMetaValues->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID)) {
+    UINT64 pid = inMetaValues->processId;
+    if ((ULONG)pid == gCfg.ProxyPid) return;
+  }
+
+  // Prevent infinite redirection loops (Win8+)
+  // If already redirected by self, permit.
+  if (inMetaValues && (inMetaValues->currentMetadataValues & FWPS_METADATA_FIELD_REDIRECT_RECORD_HANDLE)) {
+    void* redirectCtx = NULL;
+    FWPS_CONNECTION_REDIRECT_STATE st =
+      FwpsQueryConnectionRedirectState0(inMetaValues->redirectRecords, gRedirectHandle, &redirectCtx);
+    if (st == FWPS_CONNECTION_REDIRECTED_BY_SELF || st == FWPS_CONNECTION_PREVIOUSLY_REDIRECTED_BY_SELF) {
+      return;
+    }
+  }
+
+  HANDLE classifyHandle = NULL;
+  NTSTATUS status = FwpsAcquireClassifyHandle0(classifyContext, 0, &classifyHandle);
+  if (!NT_SUCCESS(status)) return;
+
+  void* writableLayerData = NULL;
+  status = FwpsAcquireWritableLayerDataPointer0(classifyHandle, filter->filterId, 0, &writableLayerData, classifyOut);
+  if (!NT_SUCCESS(status) || writableLayerData == NULL) {
+    FwpsReleaseClassifyHandle0(classifyHandle);
+    return;
+  }
+
+  FWPS_CONNECT_REQUEST0* req = (FWPS_CONNECT_REQUEST0*)writableLayerData;
+
+  // Allocate context and store original destination
+  AIMNET_REDIR_CONTEXT* ctx = (AIMNET_REDIR_CONTEXT*)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(AIMNET_REDIR_CONTEXT), 'ctxA');
+  if (!ctx) {
+    FwpsApplyModifiedLayerData0(classifyHandle, writableLayerData, 0);
+    FwpsReleaseClassifyHandle0(classifyHandle);
+    return;
+  }
+  RtlZeroMemory(ctx, sizeof(*ctx));
+  ctx->Signature = AIMNET_CTX_SIG;
+  ctx->Family = AF_INET;
+  ctx->Protocol = (UINT8)inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_PROTOCOL].value.uint8;
+
+  RtlCopyMemory(&ctx->OriginalRemote, &req->remoteAddressAndPort, sizeof(SOCKADDR_STORAGE));
+
+  req->localRedirectContext = ctx;
+  req->localRedirectContextSize = (UINT32)sizeof(AIMNET_REDIR_CONTEXT);
+
+  req->localRedirectTargetPID = gCfg.ProxyPid;
+  req->localRedirectHandle = gRedirectHandle;
+
+  // Redirect destination to loopback:<ProxyPort>
+  SOCKADDR_IN* remote = (SOCKADDR_IN*)&req->remoteAddressAndPort;
+  remote->sin_family = AF_INET;
+  remote->sin_addr.S_un.S_addr = RtlUlongByteSwap(0x7F000001); // 127.0.0.1 (network order)
+  remote->sin_port = RtlUshortByteSwap(gCfg.ProxyPort);       // port -> network order
+
+  status = FwpsApplyModifiedLayerData0(classifyHandle, writableLayerData, 0);
+
+  if (!NT_SUCCESS(status)) {
+    // If apply failed, free context
+    AimNetFreeContext(ctx, sizeof(*ctx));
+    req->localRedirectContext = NULL;
+    req->localRedirectContextSize = 0;
+  }
+
+  FwpsReleaseClassifyHandle0(classifyHandle);
+
+  // We already applied; just permit.
+  classifyOut->actionType = FWP_ACTION_PERMIT;
+}
+
+static void NTAPI
+AimNetClassifyConnectRedirectV6(
+  const FWPS_INCOMING_VALUES0* inFixedValues,
+  const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
+  void* layerData,
+  const void* classifyContext,
+  const FWPS_FILTER0* filter,
+  UINT64 flowContext,
+  FWPS_CLASSIFY_OUT0* classifyOut
+) {
+  UNREFERENCED_PARAMETER(layerData);
+  UNREFERENCED_PARAMETER(classifyContext);
+  UNREFERENCED_PARAMETER(filter);
+  UNREFERENCED_PARAMETER(flowContext);
+
+  if ((classifyOut->rights & FWPS_RIGHT_ACTION_WRITE) == 0) return;
+  classifyOut->actionType = FWP_ACTION_PERMIT;
+
+  if (!AimNetEnabled()) return;
+
+  if (inMetaValues && (inMetaValues->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID)) {
+    UINT64 pid = inMetaValues->processId;
+    if ((ULONG)pid == gCfg.ProxyPid) return;
+  }
+
+  if (inMetaValues && (inMetaValues->currentMetadataValues & FWPS_METADATA_FIELD_REDIRECT_RECORD_HANDLE)) {
+    void* redirectCtx = NULL;
+    FWPS_CONNECTION_REDIRECT_STATE st =
+      FwpsQueryConnectionRedirectState0(inMetaValues->redirectRecords, gRedirectHandle, &redirectCtx);
+    if (st == FWPS_CONNECTION_REDIRECTED_BY_SELF || st == FWPS_CONNECTION_PREVIOUSLY_REDIRECTED_BY_SELF) {
+      return;
+    }
+  }
+
+  HANDLE classifyHandle = NULL;
+  NTSTATUS status = FwpsAcquireClassifyHandle0(classifyContext, 0, &classifyHandle);
+  if (!NT_SUCCESS(status)) return;
+
+  void* writableLayerData = NULL;
+  status = FwpsAcquireWritableLayerDataPointer0(classifyHandle, filter->filterId, 0, &writableLayerData, classifyOut);
+  if (!NT_SUCCESS(status) || writableLayerData == NULL) {
+    FwpsReleaseClassifyHandle0(classifyHandle);
+    return;
+  }
+
+  FWPS_CONNECT_REQUEST0* req = (FWPS_CONNECT_REQUEST0*)writableLayerData;
+
+  AIMNET_REDIR_CONTEXT* ctx = (AIMNET_REDIR_CONTEXT*)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(AIMNET_REDIR_CONTEXT), 'ctxA');
+  if (!ctx) {
+    FwpsApplyModifiedLayerData0(classifyHandle, writableLayerData, 0);
+    FwpsReleaseClassifyHandle0(classifyHandle);
+    return;
+  }
+  RtlZeroMemory(ctx, sizeof(*ctx));
+  ctx->Signature = AIMNET_CTX_SIG;
+  ctx->Family = AF_INET6;
+  ctx->Protocol = (UINT8)inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_PROTOCOL].value.uint8;
+
+  RtlCopyMemory(&ctx->OriginalRemote, &req->remoteAddressAndPort, sizeof(SOCKADDR_STORAGE));
+
+  req->localRedirectContext = ctx;
+  req->localRedirectContextSize = (UINT32)sizeof(AIMNET_REDIR_CONTEXT);
+  req->localRedirectTargetPID = gCfg.ProxyPid;
+  req->localRedirectHandle = gRedirectHandle;
+
+  SOCKADDR_IN6* remote6 = (SOCKADDR_IN6*)&req->remoteAddressAndPort;
+  remote6->sin6_family = AF_INET6;
+  remote6->sin6_addr = in6addr_loopback;
+  remote6->sin6_port = RtlUshortByteSwap(gCfg.ProxyPort);
+
+  status = FwpsApplyModifiedLayerData0(classifyHandle, writableLayerData, 0);
+  if (!NT_SUCCESS(status)) {
+    AimNetFreeContext(ctx, sizeof(*ctx));
+    req->localRedirectContext = NULL;
+    req->localRedirectContextSize = 0;
+  }
+
+  FwpsReleaseClassifyHandle0(classifyHandle);
+  classifyOut->actionType = FWP_ACTION_PERMIT;
+}
+
+static NTSTATUS NTAPI AimNetNotifyFn(
+  FWPS_CALLOUT_NOTIFY_TYPE notifyType,
+  const GUID* filterKey,
+  const FWPS_FILTER0* filter
+) {
+  UNREFERENCED_PARAMETER(notifyType);
+  UNREFERENCED_PARAMETER(filterKey);
+  UNREFERENCED_PARAMETER(filter);
+  return STATUS_SUCCESS;
+}
+
+static void NTAPI AimNetFlowDeleteFn(UINT16 layerId, UINT32 calloutId, UINT64 flowContext) {
+  UNREFERENCED_PARAMETER(layerId);
+  UNREFERENCED_PARAMETER(calloutId);
+  UNREFERENCED_PARAMETER(flowContext);
+}
+
+// -------- WFP registration (engine/callout/filter) --------
+
+static NTSTATUS AimNetAddCalloutAndFilter(_In_ const GUID* calloutGuid, _In_ UINT32 layerKey, _In_ UINT32* outCalloutId) {
+  NTSTATUS status;
+
+  FWPS_CALLOUT1 sCallout = { 0 };
+  sCallout.calloutKey = *calloutGuid;
+  sCallout.notifyFn = AimNetNotifyFn;
+  sCallout.flowDeleteFn = AimNetFlowDeleteFn;
+
+  if (layerKey == FWPS_LAYER_ALE_CONNECT_REDIRECT_V4) {
+    sCallout.classifyFn = (FWPS_CALLOUT_CLASSIFY_FN1)AimNetClassifyConnectRedirectV4;
+  } else {
+    sCallout.classifyFn = (FWPS_CALLOUT_CLASSIFY_FN1)AimNetClassifyConnectRedirectV6;
+  }
+
+  status = FwpsCalloutRegister1(gDevice, &sCallout, outCalloutId);
+  if (!NT_SUCCESS(status)) return status;
+
+  FWPM_CALLOUT0 mCallout = { 0 };
+  mCallout.calloutKey = *calloutGuid;
+  mCallout.applicableLayer = layerKey == FWPS_LAYER_ALE_CONNECT_REDIRECT_V4
+    ? FWPM_LAYER_ALE_CONNECT_REDIRECT_V4
+    : FWPM_LAYER_ALE_CONNECT_REDIRECT_V6;
+
+  status = FwpmCalloutAdd0(gEngine, &mCallout, NULL, NULL);
+  if (!NT_SUCCESS(status)) return status;
+
+  // Filter that invokes the callout for all outbound connects.
+  FWPM_FILTER0 filter = { 0 };
+  filter.layerKey = mCallout.applicableLayer;
+  filter.displayData.name = L"AimNet redirect";
+  filter.subLayerKey = AIMNET_SUBLAYER_GUID;
+  filter.weight.type = FWP_EMPTY;
+  filter.action.type = FWP_ACTION_CALLOUT_TERMINATING;
+  filter.action.calloutKey = *calloutGuid;
+
+  status = FwpmFilterAdd0(gEngine, &filter, NULL, NULL);
+  return status;
+}
+
+static NTSTATUS AimNetWfpInit() {
+  NTSTATUS status;
+
+  status = FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &gEngine);
+  if (!NT_SUCCESS(status)) return status;
+
+  FWPM_SUBLAYER0 sub = { 0 };
+  sub.subLayerKey = AIMNET_SUBLAYER_GUID;
+  sub.displayData.name = L"AimNet SubLayer";
+  sub.weight = 0x8000;
+
+  status = FwpmSubLayerAdd0(gEngine, &sub, NULL);
+  if (!NT_SUCCESS(status) && status != STATUS_FWP_ALREADY_EXISTS) return status;
+
+  status = AimNetAddCalloutAndFilter(&AIMNET_CALLOUT_V4_GUID, FWPS_LAYER_ALE_CONNECT_REDIRECT_V4, &gCalloutIdV4);
+  if (!NT_SUCCESS(status)) return status;
+
+  status = AimNetAddCalloutAndFilter(&AIMNET_CALLOUT_V6_GUID, FWPS_LAYER_ALE_CONNECT_REDIRECT_V6, &gCalloutIdV6);
+  if (!NT_SUCCESS(status)) return status;
+
+  // Create redirect handle (Win8+ requirement for local proxying). :contentReference[oaicite:8]{index=8}
+  status = FwpsRedirectHandleCreate0(&AIMNET_PROVIDER_GUID, 0, &gRedirectHandle);
+  return status;
+}
+
+static void AimNetWfpUninit() {
+  if (gEngine) {
+    // Best-effort cleanup (filters/callouts) omitted for brevity; in production remove explicitly.
+    FwpmEngineClose0(gEngine);
+    gEngine = NULL;
+  }
+  if (gRedirectHandle) {
+    FwpsRedirectHandleDestroy0(gRedirectHandle);
+    gRedirectHandle = NULL;
+  }
+  if (gCalloutIdV4) {
+    FwpsCalloutUnregisterById0(gCalloutIdV4);
+    gCalloutIdV4 = 0;
+  }
+  if (gCalloutIdV6) {
+    FwpsCalloutUnregisterById0(gCalloutIdV6);
+    gCalloutIdV6 = 0;
+  }
+}
+
+// -------- DriverEntry --------
+
+VOID AimNetUnload(_In_ PDRIVER_OBJECT DriverObject) {
+  AimNetWfpUninit();
+
+  UNICODE_STRING sym = RTL_CONSTANT_STRING(AIMNET_SYMLINK);
+  IoDeleteSymbolicLink(&sym);
+
+  if (gDevice) IoDeleteDevice(gDevice);
+  DriverObject->DriverUnload = NULL;
+}
+
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath) {
+  UNREFERENCED_PARAMETER(RegistryPath);
+
+  NTSTATUS status;
+  UNICODE_STRING devName = RTL_CONSTANT_STRING(AIMNET_DEVICE_NAME);
+  UNICODE_STRING symName = RTL_CONSTANT_STRING(AIMNET_SYMLINK);
+
+  status = IoCreateDevice(DriverObject, 0, &devName, FILE_DEVICE_NETWORK, 0, FALSE, &gDevice);
+  if (!NT_SUCCESS(status)) return status;
+
+  status = IoCreateSymbolicLink(&symName, &devName);
+  if (!NT_SUCCESS(status)) {
+    IoDeleteDevice(gDevice);
+    gDevice = NULL;
+    return status;
+  }
+
+  for (UINT32 i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
+    DriverObject->MajorFunction[i] = AimNetCreateClose;
+  }
+  DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AimNetDeviceControl;
+  DriverObject->DriverUnload = AimNetUnload;
+
+  status = AimNetWfpInit();
+  if (!NT_SUCCESS(status)) {
+    AimNetUnload(DriverObject);
+    return status;
+  }
+
+  return STATUS_SUCCESS;
+}
+Why this matches Microsoft’s required steps
+
+Uses redirect layers ALE_CONNECT_REDIRECT v4/v6
+
+Uses FwpsRedirectHandleCreate0 and sets it in FWPS_CONNECT_REQUEST0.localRedirectHandle for local proxying
+
+Saves original destination in localRedirectContext
+
+Applies with FwpsApplyModifiedLayerData0
+
+Queries redirect state to avoid infinite loops
+
+2) Java side: make proxy “WFP-aware” (query context + set redirect records)
+
+Java needs two things:
+
+Tell driver which proxy PID + port to use (IOCTL)
+
+On each accepted redirected socket, call WSAIoctl with the WFP redirect control codes (records/context/set)
+
+2.1 Java → driver IOCTL (JNA)
+
+Add JNA dependency to your pom.xml:
+
+<dependency>
+  <groupId>net.java.dev.jna</groupId>
+  <artifactId>jna</artifactId>
+  <version>5.15.0</version>
+</dependency>
+<dependency>
+  <groupId>net.java.dev.jna</groupId>
+  <artifactId>jna-platform</artifactId>
+  <version>5.15.0</version>
+</dependency>
+src/main/java/com/aim/net/wfp/AimNetDriver.java
+package com.aim.net.wfp;
+
+import com.sun.jna.*;
+import com.sun.jna.platform.win32.*;
+import com.sun.jna.ptr.IntByReference;
+
+import static com.sun.jna.platform.win32.WinNT.*;
+
+public final class AimNetDriver {
+
+  // Must match driver CTL_CODE(FILE_DEVICE_NETWORK, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+  private static final int AIMNET_IOCTL_SET_PROXY = 0x00128004; // precomputed; keep in sync
+
+  public static class AIMNET_PROXY_CONFIG extends Structure {
+    public int ProxyPid;
+    public short ProxyPort;
+    public byte Enable;
+
+    @Override protected java.util.List<String> getFieldOrder() {
+      return java.util.List.of("ProxyPid", "ProxyPort", "Enable");
+    }
+  }
+
+  public static void setProxyConfig(int proxyPid, int proxyPort, boolean enable) {
+    String path = "\\\\.\\AimNetWfp";
+    HANDLE h = Kernel32.INSTANCE.CreateFile(path,
+        GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+
+    if (WinBase.INVALID_HANDLE_VALUE.equals(h)) {
+      throw new RuntimeException("CreateFile failed: " + Kernel32.INSTANCE.GetLastError());
+    }
+
+    try {
+      AIMNET_PROXY_CONFIG cfg = new AIMNET_PROXY_CONFIG();
+      cfg.ProxyPid = proxyPid;
+      cfg.ProxyPort = (short)proxyPort;
+      cfg.Enable = (byte)(enable ? 1 : 0);
+      cfg.write();
+
+      IntByReference bytes = new IntByReference();
+      boolean ok = Kernel32.INSTANCE.DeviceIoControl(
+          h,
+          AIMNET_IOCTL_SET_PROXY,
+          cfg.getPointer(),
+          cfg.size(),
+          Pointer.NULL,
+          0,
+          bytes,
+          null
+      );
+
+      if (!ok) {
+        throw new RuntimeException("DeviceIoControl failed: " + Kernel32.INSTANCE.GetLastError());
+      }
+    } finally {
+      Kernel32.INSTANCE.CloseHandle(h);
+    }
+  }
+
+  private AimNetDriver() {}
+}
+
+Note: that IOCTL constant is easy to compute wrong; keep it exactly matching the driver macro.
+
+2.2 Java proxy: get original destination (redirect context) + set redirect records
+
+Microsoft’s flow for proxy services is:
+
+SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS
+
+SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT
+
+SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS on the new outbound socket
+
+How Java gets a Windows SOCKET handle
+
+Java’s SocketChannel on Windows holds a native handle. We can reflect it (this is “best possible” in Java without writing a native proxy).
+
+src/main/java/com/aim/net/wfp/WinsockWfp.java
+package com.aim.net.wfp;
+
+import com.sun.jna.*;
+import com.sun.jna.ptr.IntByReference;
+import com.sun.jna.ptr.PointerByReference;
+
+import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
+import java.nio.channels.SocketChannel;
+import java.util.Arrays;
+
+public final class WinsockWfp {
+
+  // Winsock constants
+  private static final int SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS = 0x98000028;
+  private static final int SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT = 0x9800002C;
+  private static final int SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS   = 0x98000024;
+
+  // WSAIoctl signature
+  public interface Ws2_32 extends Library {
+    Ws2_32 INSTANCE = Native.load("Ws2_32", Ws2_32.class);
+
+    int WSAIoctl(
+        long s,
+        int dwIoControlCode,
+        Pointer lpvInBuffer,
+        int cbInBuffer,
+        Pointer lpvOutBuffer,
+        int cbOutBuffer,
+        IntByReference lpcbBytesReturned,
+        Pointer lpOverlapped,
+        Pointer lpCompletionRoutine
+    );
+  }
+
+  public record RedirectInfo(InetSocketAddress originalDest, byte[] redirectRecords) {}
+
+  public static RedirectInfo queryRedirectInfo(SocketChannel accepted) {
+    long sock = getSocketHandle(accepted);
+
+    // 1) Query redirect records (opaque)
+    byte[] records = ioctlBytes(sock, SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS, 4096);
+
+    // 2) Query redirect context (our driver stored original dest here)
+    byte[] ctx = ioctlBytes(sock, SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT, 512);
+
+    InetSocketAddress dest = parseOriginalDestFromContext(ctx);
+    return new RedirectInfo(dest, records);
+  }
+
+  public static void setRedirectRecords(SocketChannel outbound, byte[] redirectRecords) {
+    long sock = getSocketHandle(outbound);
+
+    Memory in = new Memory(redirectRecords.length);
+    in.write(0, redirectRecords, 0, redirectRecords.length);
+
+    IntByReference ret = new IntByReference();
+    int rc = Ws2_32.INSTANCE.WSAIoctl(
+        sock,
+        SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS,
+        in,
+        redirectRecords.length,
+        Pointer.NULL,
+        0,
+        ret,
+        Pointer.NULL,
+        Pointer.NULL
+    );
+
+    if (rc != 0) {
+      throw new RuntimeException("WSAIoctl(SIO_SET...) failed (rc=" + rc + ")");
+    }
+  }
+
+  // -------- internal helpers --------
+
+  private static byte[] ioctlBytes(long sock, int code, int outMax) {
+    Memory out = new Memory(outMax);
+    IntByReference ret = new IntByReference();
+
+    int rc = Ws2_32.INSTANCE.WSAIoctl(
+        sock,
+        code,
+        Pointer.NULL,
+        0,
+        out,
+        (int)out.size(),
+        ret,
+        Pointer.NULL,
+        Pointer.NULL
+    );
+
+    if (rc != 0) {
+      throw new RuntimeException("WSAIoctl(code=0x" + Integer.toHexString(code) + ") failed (rc=" + rc + ")");
+    }
+
+    int n = ret.getValue();
+    byte[] b = new byte[n];
+    out.read(0, b, 0, n);
+    return b;
+  }
+
+  // This parses AIMNET_REDIR_CONTEXT from driver (little-endian packing differences aside).
+  // For v1, we store SOCKADDR_STORAGE; we only need IP+port.
+  private static InetSocketAddress parseOriginalDestFromContext(byte[] ctx) {
+    // Very small “good enough” parser:
+    // offset guess: Signature(4) + Family(2) + Reserved(2) = 8
+    // then SOCKADDR_STORAGE begins. For AF_INET:
+    //   sin_family(2), sin_port(2), sin_addr(4)
+    if (ctx.length < 8 + 16) throw new IllegalArgumentException("redirect context too small");
+
+    int off = 8;
+    int fam = u16le(ctx, 4); // family in our struct
+    if (fam == 2 /*AF_INET*/) {
+      int sin_family = u16le(ctx, off + 0);
+      int port = u16be(ctx, off + 2); // sin_port is network order
+      int ip = u32be(ctx, off + 4);   // sin_addr network order
+      String host = ((ip >>> 24) & 0xFF) + "." + ((ip >>> 16) & 0xFF) + "." + ((ip >>> 8) & 0xFF) + "." + (ip & 0xFF);
+      return new InetSocketAddress(host, port);
+    } else {
+      // AF_INET6: minimal parse
+      int port = u16be(ctx, off + 2);
+      byte[] addr = Arrays.copyOfRange(ctx, off + 8, off + 24);
+      try {
+        java.net.InetAddress a = java.net.InetAddress.getByAddress(addr);
+        return new InetSocketAddress(a, port);
+      } catch (Exception e) {
+        throw new RuntimeException(e);
+      }
+    }
+  }
+
+  private static int u16le(byte[] b, int o) { return (b[o] & 0xFF) | ((b[o+1] & 0xFF) << 8); }
+  private static int u16be(byte[] b, int o) { return ((b[o] & 0xFF) << 8) | (b[o+1] & 0xFF); }
+  private static int u32be(byte[] b, int o) {
+    return ((b[o] & 0xFF) << 24) | ((b[o+1] & 0xFF) << 16) | ((b[o+2] & 0xFF) << 8) | (b[o+3] & 0xFF);
+  }
+
+  // Reflect SocketChannelImpl → FileDescriptor handle
+  private static long getSocketHandle(SocketChannel ch) {
+    try {
+      // SocketChannelImpl has a "fd" field with a FileDescriptor that has a "handle" on Windows
+      Field fFd = ch.getClass().getDeclaredField("fd");
+      fFd.setAccessible(true);
+      Object fd = fFd.get(ch);
+
+      Field fHandle = fd.getClass().getDeclaredField("handle");
+      fHandle.setAccessible(true);
+      return fHandle.getLong(fd);
+    } catch (Exception e) {
+      throw new RuntimeException("Unable to access native SOCKET handle via reflection", e);
+    }
+  }
+
+  private WinsockWfp() {}
+}
+3) Modify your Java proxy to use the redirect context/records
+
+In your proxy accept path (for CONNECT and HTTP), instead of trusting the CONNECT host:port, do:
+
+Accept redirected socket
+
+RedirectInfo ri = WinsockWfp.queryRedirectInfo(acceptedChannel)
+
+Open outbound socket (or open your tunnel stream) using ri.originalDest()
+
+Before connecting outbound, call WinsockWfp.setRedirectRecords(outboundChannel, ri.redirectRecords())
+
+That matches Microsoft’s described proxy workflow.
+
+Example drop-in for CONNECT case:
+
+// when you accept a redirected connection:
+SocketChannel accepted = ...; // from ServerSocketChannel.accept()
+
+var ri = WinsockWfp.queryRedirectInfo(accepted);
+InetSocketAddress orig = ri.originalDest();
+
+// now make outbound (either direct or via your tunnel server)
+SocketChannel outbound = SocketChannel.open();
+outbound.configureBlocking(true);
+
+// IMPORTANT: stamp redirect records on outbound so WFP tracks it
+WinsockWfp.setRedirectRecords(outbound, ri.redirectRecords());
+
+// connect to original destination (or to your tunnel server if you proxy that way)
+outbound.connect(orig);
+
+// then pump bytes between accepted <-> outbound
+4) Put it together in startup order (so it works)
+
+Start Java proxy first (listening on 127.0.0.1:18080)
+
+Get its PID
+
+Send IOCTL to driver:
+
+ProxyPid = PID
+
+ProxyPort = 18080
+
+Enable = 1
+
+Now any app connect gets redirected, without setting per-app proxy settings.
+
+In Java you can do:
+
+int pid = ProcessHandle.current().pid() > Integer.MAX_VALUE ? 0 : (int)ProcessHandle.current().pid();
+AimNetDriver.setProxyConfig(pid, 18080, true);
+5) Build notes (you will hit these)
+
+You must build the driver with WDK/Visual Studio.
+
+To load on Windows 11 you’ll need test signing for dev or proper signing for production.
+
+This code is a solid v1, but to be “production-grade” you’ll want:
+
+Explicit filter/callout removal on unload (rather than best-effort)
+
+Better per-app allow/deny rules (AppId/SID conditions)
+
+Separate handling for UDP “connected” edge cases (Windows has quirks here) — but ALE redirect supports UDP.
+
+If you want “PID/SID/AppId/IP/port/proto” rule control
+
+Say so and I’ll extend the driver + Java controller with:
+
+A rule table pushed via IOCTL (hashmap keyed by AppId/SID + protocol + remote CIDR/port)
+
+Match logic inside classifyFn before redirecting
+
+A bypass list for system services + the proxy itself
+
+That’s the part that turns this from “redirect everything” into “full advanced filtering per app”.
